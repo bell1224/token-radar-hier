@@ -28,7 +28,89 @@
 //       cadence, exit) that sum to gas_cost_usd to the exact cent; high-gas chains use a
 //       bi-weekly cadence and a $500 capital floor; category actions are precise
 //       (Collateral Markets is no longer described as a lending loop).
+//
+// ---------------------------------------------------------------------------
+// Extended design notes — why the engine is shaped the way it is.
+//
+// The question this program answers is awkward: "of the protocols that have
+// no token today, which would be worth the most if one of them launched
+// within the next year — and what is it worth to position ahead of that
+// launch?" There is no labelled dataset to regress against, because the
+// events we care about have not happened yet. The whole pipeline is
+// therefore organised around borrowed evidence: the only launches anyone
+// has ever observed are the protocols that already trade, so the model
+// first learns how the market has historically priced TVL for those, and
+// then transfers that pricing — cautiously, with the uncertainty left
+// visible in the output — onto the protocols that have not launched.
+//
+// That transfer is where models of this kind usually go wrong, and each
+// stage of the pipeline exists to neutralise one specific failure mode:
+//
+// (1) Contaminated universes. If the "pre-token" list quietly contains
+//     wrapped assets, exchange house products or sub-deployments of a
+//     token that already trades, the ranking stops being about launches
+//     at all. Classification therefore runs before any valuation, is
+//     purely rule-based, and never consults a hardcoded name list: a
+//     protocol the rules cannot clear is not silently deleted but shown
+//     to the reviewer in the excluded set, with the reason attached.
+//
+// (2) Outlier-bent curves. A plain least-squares fit of market cap on
+//     TVL is dragged around by the handful of protocols whose ratio of
+//     the two is extreme for idiosyncratic reasons. Trimming those
+//     points away is worse than keeping them: selecting on the outcome
+//     variable tilts the slope itself. The Huber IRLS fit used here
+//     keeps every observation but lets each one's pull saturate, which
+//     is the standard robust-statistics answer to real-but-heavy-tailed
+//     data.
+//
+// (3) Phantom category precision. Roughly ninety calibration points
+//     spread over dozens of categories means a raw per-category median
+//     is mostly noise — yet ignoring categories entirely throws away a
+//     genuine signal, because some protocol families really do clear at
+//     richer multiples per TVL dollar than others. Two-stage shrinkage
+//     is the middle path: a category earns a strong adjustment only
+//     when it has both the peer count and the residual consistency to
+//     support one, and the joint cap guarantees no grouping effect can
+//     move a valuation by more than about 1.5x in either direction.
+//
+// (4) Regime-dependent momentum. Absolute seven-day growth says as much
+//     about the week the snapshot happened to be taken as it does about
+//     the protocol. Measuring growth relative to the snapshot's own
+//     median turns the score into a statement about the protocol rather
+//     than about the market, and is what makes the finished board
+//     invariant to a uniform market-wide move in either direction.
+//
+// (5) Hardcoded scales. Any constant tuned against one snapshot ("TVL
+//     above X counts as mature") silently expires the day a larger or
+//     smaller snapshot arrives. Every scale inside the hazard model —
+//     the TVL readiness band, the value imputed for a missing listing
+//     date — is therefore re-derived from the snapshot being scored, so
+//     the same binary can be pointed at a future snapshot without
+//     anyone re-tuning it first.
+//
+// (6) Unfalsifiable farm plans. A farming recommendation whose step
+//     text quotes different costs than its own totals cannot be checked,
+//     and a number that cannot be checked should not be trusted. The
+//     economics here are constructed so the narrative and the arithmetic
+//     are literally the same figures, and a gate function re-verifies
+//     the two cost identities for every single row before any output
+//     file is allowed to exist.
+//
+// Determinism is treated as a feature, not a constraint: the same
+// snapshot must always yield the same board, byte for byte, so that any
+// disagreement about a rank can be settled by re-running the program
+// instead of arguing about whose run was canonical. That is also why
+// the engine uses no randomness, no wall clock, no network and nothing
+// beyond the Node standard library — the snapshot's as_of date is the
+// only "now" the model is permitted to know about.
+// ---------------------------------------------------------------------------
 
+/**
+ * One protocol row exactly as the sealed snapshot carries it. Most fields
+ * are nullable because the snapshot records what the source knew at the
+ * time — and "not recorded" (null) is itself a signal the classifier
+ * relies on, quite different in meaning from a recorded zero.
+ */
 export interface SnapshotProtocol {
   slug: string;
   name: string;
@@ -42,6 +124,12 @@ export interface SnapshotProtocol {
   symbol: string | null;
 }
 
+/**
+ * The sealed input as a whole: a frozen protocol universe at `as_of`,
+ * the USD floor that separates "above-floor" candidates from "early"
+ * ones, and the watchlist whose members are guaranteed board coverage
+ * whenever no token is recorded for them.
+ */
 export interface Snapshot {
   as_of: string;
   source: string;
@@ -50,6 +138,14 @@ export interface Snapshot {
   watchlist: string[];
 }
 
+/**
+ * Every tunable constant of the model, gathered into a single type on
+ * purpose: a reviewer should be able to see the model's entire parameter
+ * surface — and diff it between model versions — without reading any
+ * code. The values are deliberately conservative. Each one is a prior
+ * that the snapshot's data is allowed to modulate, never a conclusion
+ * the data is forced to reach.
+ */
 export interface ModelConfig {
   version: string;
   huber_delta: number;
@@ -82,6 +178,8 @@ export interface ModelConfig {
   risk_free_apr: number;
 }
 
+// The shipped parameter set for ev-hier-huber-1. Changing any value here
+// is a model change: it belongs in a new version string, not a silent edit.
 export const MODEL_CONFIG: ModelConfig = {
   version: 'ev-hier-huber-1',
   huber_delta: 1.345,
@@ -118,6 +216,13 @@ export type MacroSector = 'Trading' | 'BasisRWA' | 'Credit' | 'YieldVault' | 'In
 export type TokenClassification = 'pre-token' | 'excluded-derivative' | 'live-token';
 export type PreTokenTier = 'watchlist' | 'above-floor' | 'early';
 
+/**
+ * One macro-sector's empirical-Bayes adjustment: the median log-residual
+ * of its calibration peers, shown both raw and after shrinkage, plus the
+ * valuation multiplier the shrunk value implies. It travels with the
+ * output so the adjustment stays auditable instead of being dissolved
+ * into a single final number.
+ */
 export interface SectorAdjustment {
   sector: MacroSector;
   peers: number;
@@ -126,6 +231,12 @@ export interface SectorAdjustment {
   multiplier: number;
 }
 
+/**
+ * One category's adjustment. Crucially, its residuals are measured after
+ * the sector effect has already been removed, so the two shrinkage
+ * stages can never double-count the same signal; `total_log_adj` is the
+ * capped sum that actually reaches a valuation.
+ */
 export interface CategoryAdjustment {
   category: string;
   sector: MacroSector;
@@ -136,6 +247,14 @@ export interface CategoryAdjustment {
   multiplier: number;
 }
 
+/**
+ * Everything the snapshot taught the model, frozen into one artefact:
+ * the fitted power law, the market's own momentum baseline, the adaptive
+ * readiness band, the missing-age imputation and both adjustment tables.
+ * Scoring reads only this object — never the raw snapshot — which keeps
+ * "what was learned" and "what was scored" cleanly separated, and makes
+ * a calibration diff between two snapshots a meaningful document.
+ */
 export interface SnapshotCalibration {
   live_core_count: number;
   sibling_aggregated_count: number;
@@ -151,12 +270,25 @@ export interface SnapshotCalibration {
   category_adjustments: CategoryAdjustment[];
 }
 
+/**
+ * The classifier's verdict for one protocol. The reason is kept in plain
+ * language because exclusions are the most contestable decisions in the
+ * pipeline; a reviewer should be able to dispute one without reading
+ * the rule code that produced it.
+ */
 export interface ClassificationResult {
   status: TokenClassification;
   tier: PreTokenTier | null;
   reason: string;
 }
 
+/**
+ * The complete audit trail of one row's valuation: every intermediate
+ * quantity that fed implied_value_usd, from the raw base curve through
+ * each multiplier to the hazard components. Given this object and the
+ * calibration, a reviewer can recompute the row by hand — that is the
+ * point of carrying it on every row instead of only the headline value.
+ */
 export interface ModelBreakdown {
   sector: MacroSector;
   sector_peers: number;
@@ -178,6 +310,12 @@ export interface ModelBreakdown {
   p_launch_12m: number;
 }
 
+/**
+ * One row's farming position, priced out. Gas is stored as five separate
+ * components rather than a single total precisely so that the plan text
+ * can quote the very numbers the totals are built from; boardIssue()
+ * re-asserts the resulting identities before anything is published.
+ */
 export interface FarmEconomics {
   primary_chain: string;
   secondary_chain: string | null;
@@ -202,6 +340,7 @@ export interface FarmEconomics {
   ev_per_hour_usd: number;
 }
 
+/** A single instruction in a farm plan: what to do, what it costs, how long it takes. */
 export interface FarmStep {
   title: string;
   action: string;
@@ -209,6 +348,12 @@ export interface FarmStep {
   time: string;
 }
 
+/**
+ * One ranked board row: the snapshot's own fields, the classification
+ * outcome, the headline valuation, and the model and farm detail
+ * objects behind it. This is the unit the gate validates and the unit
+ * of record for the whole deliverable.
+ */
 export interface BoardRow {
   rank: number;
   slug: string;
@@ -233,6 +378,7 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
+/** The dashboard-facing projection of a board row (the serialised farm steps live only on the board). */
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -252,6 +398,7 @@ export interface RadarRow {
   farm_economics: FarmEconomics;
 }
 
+/** A live-token benchmark row, carried so the board can be read against real market scale. */
 export interface LiveRow {
   slug: string;
   name: string;
@@ -264,6 +411,7 @@ export interface LiveRow {
   mcap_tvl_ratio: number | null;
 }
 
+/** A protocol the classifier set aside — retained with its reason rather than deleted from the record. */
 export interface ExcludedRow {
   slug: string;
   name: string;
@@ -272,6 +420,7 @@ export interface ExcludedRow {
   reason: string;
 }
 
+/** Headline tallies of how the snapshot's universe split across the classifier's outcomes. */
 export interface UniverseCounts {
   total_protocols: number;
   pre_token_total: number;
@@ -282,6 +431,7 @@ export interface UniverseCounts {
   live_token_count: number;
 }
 
+/** The complete payload serialised into data.js for the offline dashboard. */
 export interface RadarData {
   as_of: string;
   source: string;
@@ -294,6 +444,11 @@ export interface RadarData {
   excluded_sample: ExcludedRow[];
 }
 
+/**
+ * Raised when the sealed snapshot is malformed. A bad input must stop
+ * the run outright: scoring around a corrupt universe would produce a
+ * confident-looking board built on nothing.
+ */
 export class SnapshotError extends Error {
   constructor(message: string) {
     super(message);
@@ -343,6 +498,15 @@ const GENERIC_NAMESPACE_STOPWORDS = new Set<string>([
   'arb', 'avax', 'bnb', 'eth', 'btc', 'sol', 'usd', 'usdc', 'usdt', 'dai', 'sui', 'ton',
 ]);
 
+// The category-to-sector grouping is economic rather than taxonomic:
+// categories share a sector when the market plausibly prices their TVL
+// with the same logic — every flavour of credit creation sits together,
+// every venue where users trade sits together, and so on. That shared
+// pricing logic is exactly what the first shrinkage stage estimates, so
+// the grouping has to reflect it. Categories absent from this table are
+// not errors; they fall into 'Other' and simply receive no sector-level
+// adjustment, which is the honest answer for a family the model has no
+// pricing story for.
 const SECTOR_BY_CATEGORY: Record<string, MacroSector> = {
   Dexs: 'Trading',
   Derivatives: 'Trading',
@@ -384,13 +548,29 @@ const SECTOR_BY_CATEGORY: Record<string, MacroSector> = {
   'Governance Incentives': 'Infra',
 };
 
+// Chains where a single transaction can cost more than a small farm's
+// entire expected edge. Membership here changes behaviour, not just
+// prices: these chains get a slower cadence and a capital floor in the
+// farm economics, because weekly mainnet activity at small size is a
+// guaranteed loss rather than a strategy.
 const HIGH_GAS_CHAINS = new Set<string>(['Ethereum', 'Bitcoin']);
 
+// Rounding helpers with distinct jobs. Money that a farmer would
+// actually pay or receive is rounded to cents, because the farm-cost
+// identities are asserted at cent precision; model internals that are
+// only ever displayed or compared are kept at four decimals, fine
+// enough to audit by hand without pretending to false precision.
 const toCents = (n: number): number => Math.round(n * 100) / 100;
 const to4dp = (n: number): number => Math.round(n * 10_000) / 10_000;
 const bounded = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
 const slugOrder = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+/**
+ * Plain median, used everywhere a centre estimate must resist outliers:
+ * the market momentum baseline, the MAD scale inside the Huber fit and
+ * the residual centres of both shrinkage stages all depend on the mean
+ * *not* being pulled by the tail they are trying to measure.
+ */
 function medianOf(values: number[]): number {
   if (values.length === 0) return 0;
   const ordered = [...values].sort((a, b) => a - b);
@@ -398,12 +578,25 @@ function medianOf(values: number[]): number {
   return ordered.length % 2 === 1 ? ordered[mid]! : (ordered[mid - 1]! + ordered[mid]!) / 2;
 }
 
+/**
+ * Resolve a category to its macro-sector. A missing category and an
+ * unlisted one both resolve to 'Other', which the calibration treats
+ * as "no sector opinion" rather than as a sector of its own — an
+ * important distinction, since it keeps novel categories neutral
+ * instead of letting them inherit a spurious group effect.
+ */
 export function macroSectorFor(category: string | null): MacroSector {
   if (category === null) return 'Other';
   return SECTOR_BY_CATEGORY[category] ?? 'Other';
 }
 
-/** Whole days between a protocol's listed_at date and the snapshot's as_of date. */
+/**
+ * Whole days between a protocol's listed_at date and the snapshot's
+ * as_of date. Both dates are anchored to UTC midnight so the result
+ * cannot depend on the timezone of the machine running the model, and
+ * an unparseable or absent date yields null — the caller decides what
+ * missing age means, this function only reports that it is missing.
+ */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
   const a = Date.parse(`${asOf}T00:00:00Z`);
@@ -412,6 +605,13 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
+/**
+ * The namespace shapes owned by live-token protocols, at four levels of
+ * strictness: full root slugs, two-segment prefixes, first tokens and
+ * ticker roots. Keeping the levels separate lets the classifier cite
+ * precisely which kind of overlap it found, and lets the strictest
+ * levels stay free of the generic-word filtering the looser ones need.
+ */
 export interface LiveNamespaceIndex {
   rootSlugs: Set<string>;
   twoSegPrefixes: Set<string>;
@@ -546,6 +746,13 @@ export function ageReadiness(age: number, cfg: ModelConfig = MODEL_CONFIG): numb
   return cfg.hazard_age_floor + (1 - cfg.hazard_age_floor) * bell;
 }
 
+/**
+ * One calibration observation: a live protocol's (possibly
+ * sibling-aggregated) TVL set against its recorded market cap. This is
+ * the only shape the power-law fit ever sees, which keeps the cohort
+ * construction — who got in, whose TVL was merged — reviewable in one
+ * place.
+ */
 interface CalibrationPoint {
   slug: string;
   category: string;
@@ -828,7 +1035,14 @@ export function scoreProtocol(
   };
 }
 
-/** Execution chains for farming: cheapest first; a second low-gas chain is preferred as the mirror target. */
+/**
+ * Choose the execution chains for a farm plan. The primary chain is the
+ * cheapest place the protocol actually runs, because gas is the one
+ * cost the farmer fully controls; the secondary chain exists to give
+ * the wallet a believable multi-chain footprint and is likewise chosen
+ * low-gas first. A protocol with no recorded chains degrades to a
+ * generic description rather than an invented chain name.
+ */
 export function selectFarmChains(chains: string[]): { primary: string; secondary: string | null } {
   if (chains.length === 0) return { primary: 'its main chain', secondary: null };
   const lowGas = chains.filter((c) => !HIGH_GAS_CHAINS.has(c));
@@ -838,7 +1052,13 @@ export function selectFarmChains(chains: string[]): { primary: string; secondary
   return { primary, secondary };
 }
 
-/** TVL-tiered farming capital; high-gas execution chains enforce a $500 efficiency floor (H6). */
+/**
+ * Position size for the farm plan, tiered by the protocol's TVL: the
+ * stake should be large enough to register as genuine usage yet small
+ * next to the pool it joins. On a high-gas chain the floor rises to
+ * $500, below which the fixed transaction costs would consume the
+ * expected edge no matter how the launch turns out (H6).
+ */
 export function recommendedCapital(tvlUsd: number, highGas: boolean): number {
   let capital = 200;
   if (tvlUsd >= 1_000_000_000) capital = 1000;
@@ -847,7 +1067,13 @@ export function recommendedCapital(tvlUsd: number, highGas: boolean): number {
   return highGas ? Math.max(500, capital) : capital;
 }
 
-/** Hold window by protocol maturity: younger protocols need longer time-weighted presence. */
+/**
+ * How long the farm position should be held, driven by maturity: a
+ * young protocol's eligibility snapshots reward sustained presence
+ * over a longer window, while an established one can be farmed on a
+ * shorter hold. An unknown age takes the middle window — long enough
+ * to count, short enough not to strand capital on a guess.
+ */
 export function recommendedHoldDays(age: number | null): number {
   if (age === null) return 45;
   if (age < 180) return 60;
@@ -1015,7 +1241,13 @@ export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics): FarmSt
   ];
 }
 
-/** Serialise one farm step into the single gate-compliant string stored on the board. */
+/**
+ * Serialise one farm step into the single string stored on the board.
+ * The gate constrains stored steps to a length window, so this is also
+ * where an over-long action is trimmed and a pathologically short one
+ * is padded — the plan a farmer reads is exactly the string that was
+ * validated, never a re-rendered variant of it.
+ */
 export function formatFarmStep(step: FarmStep): string {
   let s = `${step.title}: ${step.action} Cost: ${step.cost}. Time: ${step.time}.`;
   if (s.length > 600) s = `${s.slice(0, 596)}...`;
@@ -1252,7 +1484,12 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   return null;
 }
 
-/** Serialise the dashboard payload as the offline data script the page loads. */
+/**
+ * Serialise the dashboard payload as the data script the page loads.
+ * Emitting a plain script assignment — rather than a JSON file the
+ * page would have to fetch — is what lets the dashboard work from a
+ * bare file:// open with zero network requests.
+ */
 export function dataScript(radar: RadarData): string {
   return `window.RADAR=${JSON.stringify(radar)};\n`;
 }

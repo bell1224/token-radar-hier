@@ -145,4 +145,127 @@ A note on evidence: DefiLlama's snapshot records no token for the ranked protoco
 
 ---
 
+---
+
+## 7. Methodology — the reasoning behind the pipeline
+
+The sections above describe what the program computes. This section
+explains the thinking that produced those choices, because a model
+whose reasoning cannot be followed should not be trusted merely
+because its arithmetic is correct.
+
+### The pipeline is a chain of narrower questions
+
+The headline question — "what is this tokenless protocol worth if it
+launches?" — is too vague to answer directly, so the model never
+tries. Instead it answers four narrower questions in sequence and
+multiplies the answers together:
+
+1. *Is this actually a launch candidate?* (classification)
+2. *What does the market currently pay, per TVL dollar, for things
+   like this?* (calibration)
+3. *How likely is a launch within twelve months?* (hazard)
+4. *What would positioning for it cost and return?* (farm economics)
+
+Each stage consumes only the previous stage's output. That separation
+is deliberate: when a rank looks wrong, there is exactly one stage to
+argue with, and each stage can be audited — or replaced — without
+disturbing the others.
+
+### Calibration means borrowing prices from the already-launched
+
+There is no dataset of "protocols that later launched and what they
+were worth", because by the time a launch is observable the protocol
+has left the population we score. The only usable evidence is the
+cross-section of protocols that already have tokens: their TVL and
+market caps describe what the market, in aggregate, has been willing
+to pay for locked value in each protocol family. The power law fitted
+in Step A is a summary of that collective behaviour, not a law of
+nature, and the model treats it accordingly — as a prior to be
+adjusted (Step B), discounted by launch probability (Step D) and
+presented with its fit quality attached, never as a valuation oracle.
+
+Two properties of that borrowing deserve emphasis. First, the fit is
+robust rather than exact: heavy-tailed ratio data means a few
+protocols would otherwise dictate the slope for everyone, so
+influence is allowed to saturate instead of observations being
+deleted. Second, the category adjustments are shrunk rather than
+raw: a family with two live peers has a hint about its pricing, not a
+measurement, and the shrinkage formula prices it as a hint.
+
+### How to read the headline number
+
+`implied_value_usd` is a probability-weighted expectation, which
+means it is *not* a predicted launch valuation. It is the conditional
+valuation (what the protocol might be worth if it launches, given
+current market pricing of its peers) multiplied by the modelled
+chance that the launch happens at all within the window. A protocol
+can therefore rank highly by being very likely to launch at a modest
+valuation, or by carrying a large conditional valuation at moderate
+probability — the per-row breakdown exists so a reader can tell
+which of those stories any given rank is telling.
+
+### Generalisation: designing for the snapshot you have not seen
+
+The sealed snapshot is one draw from a moving ecosystem, and a model
+tuned to its quirks would fail quietly on the next one. Three
+policies guard against that:
+
+- **Market neutrality.** Momentum is scored relative to the
+  snapshot's own median move, so the board expresses opinions about
+  protocols rather than about the week the snapshot was taken. A
+  uniform rally or sell-off across the whole market leaves the
+  ranking untouched by construction, which the stress tests verify
+  literally (rank correlation 1.0 under a uniform ±15% shift).
+- **Scale invariance.** Every readiness scale is read off the
+  snapshot being scored — its own TVL quantiles, its own age
+  distribution — rather than frozen as constants. A future snapshot
+  twice as large rescales the model itself; nothing needs re-tuning
+  by hand, and nothing silently expires.
+- **Honest missing data.** A missing field is information, not an
+  error to be patched with a punishing constant. Where the model must
+  proceed without a value (most often the listing date), it imputes
+  from the observed distribution of the values it does have, and the
+  imputed figure is published in the calibration block so its size
+  can be argued with.
+
+The same spirit explains what the model refuses to do. It hardcodes
+no protocol names, because a name list is overfitting in its purest
+form. It makes no network calls, because an input that can change
+between runs destroys reproducibility. And it never treats the
+absence of a recorded token as proof that none exists — the
+snapshot is evidence, and the model says so on its face.
+
+### Known limitations
+
+- The calibration cohort is small (about ninety protocols), so the
+  power law and the adjustments carry wide uncertainty even where
+  the point estimates look precise. Ranks near each other should be
+  read as ties for practical purposes.
+- A derivative whose token-bearing parent sits outside the snapshot
+  cannot be detected by namespace rules and will be ranked as an
+  independent candidate. This is the model's acknowledged blind
+  spot, accepted because the alternative — guessing at parents the
+  data does not show — would manufacture exclusions.
+- The hazard model is a structured judgement, not a fitted survival
+  model: its weights encode the belief that maturity and scale
+  dominate momentum as launch predictors, and a reader who disagrees
+  with that belief should expect different ranks from the same data.
+- Farm economics use stylised gas schedules rather than live fee
+  markets, because the program is offline by design. The schedules
+  are built to be arithmetically consistent and directionally
+  honest, not to quote a fee that will hold next week.
+
+### Challenging a number
+
+Every figure on the board can be traced without running anything
+else: the calibration block states the fitted curve and every
+adjustment, each row carries its full breakdown, and the gate
+function's checks are listed in `boardIssue()`. If a rank looks
+wrong, the productive questions are, in order: was the protocol
+classified correctly, is its category's adjustment defensible given
+its peers, and do the hazard components match what the snapshot
+shows? The model is built so that each of those questions has a
+concrete artefact to point at.
+
 <sub>Entered on [make.fun](https://make.fun/?ref=esat3szt&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
